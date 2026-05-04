@@ -1,0 +1,7 @@
+node_id: slaver-1
+listen_addr: 0.0.0.0:39081
+bearer_token: dev-token
+max_backup_size: 800MiB
+
+metrics:
+  enabled: true

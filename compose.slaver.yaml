@@ -1,0 +1,10 @@
+services:
+  slaver:
+    build: .
+    image: backuphub:local
+    restart: unless-stopped
+    command: ["slaver", "--config", "/etc/backuphub/slaver.yaml"]
+    volumes:
+      - ./configs:/etc/backuphub:ro
+    ports:
+      - "39081:39081"

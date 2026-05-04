@@ -1,0 +1,10 @@
+services:
+  master:
+    build: .
+    image: backuphub:local
+    restart: unless-stopped
+    command: ["master", "--config", "/etc/backuphub/master.yaml"]
+    volumes:
+      - ./configs:/etc/backuphub:ro
+    ports:
+      - "39080:39080"

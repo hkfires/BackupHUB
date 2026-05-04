@@ -1,0 +1,10 @@
+.git
+.gitignore
+backuphub
+backuphub.exe
+*.test
+*.out
+dist
+tmp
+configs/*.yaml
+!configs/*.example.yaml

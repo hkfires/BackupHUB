@@ -1,0 +1,26 @@
+controller_id: backuphub-master
+
+slavers:
+  - id: slaver-1
+    url: http://127.0.0.1:39081
+    bearer_token: dev-token
+    dataset_id: app-data
+
+backup_policy:
+  min_interval: 35m
+  max_interval: 50m
+  full_every: 720h
+  incremental_ratio: 1
+  full_size_min: 600MiB
+  full_size_max: 700MiB
+  incremental_size_min: 150MiB
+  incremental_size_max: 250MiB
+  concurrency: 1
+  request_timeout: 10m
+  retries: 2
+  unhealthy_after: 3
+  unhealthy_cooldown: 1m
+
+metrics:
+  enabled: true
+  listen_addr: 0.0.0.0:39080

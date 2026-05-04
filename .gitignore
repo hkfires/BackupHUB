@@ -1,0 +1,6 @@
+/backuphub
+/backuphub.exe
+*.test
+*.out
+/configs/*.yaml
+!/configs/*.example.yaml
