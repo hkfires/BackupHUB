@@ -15,10 +15,12 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"backuphub/internal/config"
 	"backuphub/internal/metrics"
+	"backuphub/internal/traffic"
 )
 
 const (
@@ -31,6 +33,7 @@ type Runner struct {
 	logger  *slog.Logger
 	client  *http.Client
 	metrics *metrics.Registry
+	traffic traffic.Reader
 
 	mu     sync.Mutex
 	rng    *rand.Rand
@@ -58,14 +61,15 @@ type BackupJob struct {
 }
 
 type BackupResult struct {
-	JobID      string
-	TargetID   string
-	BackupType string
-	Seed       int64
-	Bytes      int64
-	SHA256     string
-	Attempts   int
-	Duration   time.Duration
+	JobID                      string
+	TargetID                   string
+	BackupType                 string
+	Seed                       int64
+	Bytes                      int64
+	SHA256                     string
+	Attempts                   int
+	Duration                   time.Duration
+	DownloadRateBytesPerSecond int64
 }
 
 func NewRunner(cfg config.MasterConfig, logger *slog.Logger) *Runner {
@@ -78,12 +82,20 @@ func NewRunner(cfg config.MasterConfig, logger *slog.Logger) *Runner {
 		logger:  logger.With("role", "master", "controller_id", cfg.ControllerID),
 		client:  &http.Client{},
 		metrics: metrics.NewRegistry("master"),
+		traffic: traffic.NewSystemReader(cfg.BackupPolicy.TrafficMonitor.Interfaces),
 		rng:     rand.New(rand.NewSource(time.Now().UnixNano())),
 		states:  states,
 	}
 }
 
 func (r *Runner) Run(ctx context.Context) error {
+	if r.cfg.BackupPolicy.Mode == config.BackupModeTrafficMonitor {
+		return r.runTrafficMonitor(ctx)
+	}
+	return r.runIntervalSchedules(ctx)
+}
+
+func (r *Runner) runIntervalSchedules(ctx context.Context) error {
 	concurrency := r.cfg.BackupPolicy.Concurrency
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -181,21 +193,113 @@ func (r *Runner) runTarget(ctx context.Context, target config.SlaverTarget, sem 
 	}
 }
 
-func (r *Runner) RunOnce(ctx context.Context) (BackupResult, error) {
-	target, job, ok := r.nextJob(time.Now())
+func (r *Runner) runTrafficMonitor(ctx context.Context) error {
+	p := r.cfg.BackupPolicy.TrafficMonitor
+	r.logger.Info(
+		"master traffic monitor started",
+		"sample_window_ms", p.SampleWindow.Duration.Milliseconds(),
+		"check_interval_ms", p.CheckInterval.Duration.Milliseconds(),
+		"min_control_bandwidth_bytes_per_second", p.MinControlBandwidth.BytesPerSecond,
+		"max_skew_ratio", p.MaxSkewRatio,
+		"total_bandwidth_bytes_per_second", p.TotalBandwidth.BytesPerSecond,
+		"add_ratio", p.AddRatio,
+		"burst_duration_ms", p.BurstDuration.Duration.Milliseconds(),
+		"cooldown_ms", p.Cooldown.Duration.Milliseconds(),
+	)
+
+	for {
+		sample, err := traffic.Measure(ctx, r.traffic, p.SampleWindow.Duration)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.logger.Warn("traffic monitor sample failed", "error", err)
+			if err := sleepContext(ctx, p.CheckInterval.Duration); err != nil {
+				return err
+			}
+			continue
+		}
+
+		downloadRate := traffic.AdditionalDownloadRateBytesPerSecond(sample, p.TotalBandwidth.BytesPerSecond, p.AddRatio)
+		if !sample.Balanced(p.MinControlBandwidth.BytesPerSecond, p.MaxSkewRatio) || downloadRate <= 0 {
+			r.logger.Debug(
+				"traffic monitor not ready",
+				"receive_rate_bytes_per_second", int64(sample.ReceiveRateBytesPerSecond),
+				"transmit_rate_bytes_per_second", int64(sample.TransmitRateBytesPerSecond),
+				"total_rate_bytes_per_second", int64(sample.TotalRateBytesPerSecond),
+				"skew_ratio", sample.SkewRatio,
+				"candidate_download_rate_bytes_per_second", downloadRate,
+			)
+			if err := sleepContext(ctx, p.CheckInterval.Duration); err != nil {
+				return err
+			}
+			continue
+		}
+
+		r.logger.Info(
+			"traffic monitor triggered backup",
+			"receive_rate_bytes_per_second", int64(sample.ReceiveRateBytesPerSecond),
+			"transmit_rate_bytes_per_second", int64(sample.TransmitRateBytesPerSecond),
+			"total_rate_bytes_per_second", int64(sample.TotalRateBytesPerSecond),
+			"skew_ratio", sample.SkewRatio,
+			"download_rate_bytes_per_second", downloadRate,
+			"burst_duration_ms", p.BurstDuration.Duration.Milliseconds(),
+		)
+
+		if _, err := r.runTrafficBurst(ctx, downloadRate); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			r.logger.Warn("traffic monitor burst failed", "error", err)
+		}
+
+		if p.Cooldown.Duration > 0 {
+			r.logger.Info("traffic monitor cooldown started", "cooldown_ms", p.Cooldown.Duration.Milliseconds())
+			if err := sleepContext(ctx, p.Cooldown.Duration); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (r *Runner) runTrafficBurst(ctx context.Context, downloadRateBytesPerSecond int64) (BackupResult, error) {
+	target, job, ok := r.nextTrafficBurstJob(time.Now())
 	if !ok {
 		return BackupResult{}, fmt.Errorf("no healthy slaver targets are available")
 	}
 
 	start := time.Now()
-	result, err := r.executeWithRetry(ctx, target, job)
+	burstDuration := r.cfg.BackupPolicy.TrafficMonitor.BurstDuration.Duration
+	result, err := r.executeWithRetry(ctx, target, job, downloadRateBytesPerSecond, burstDuration)
 	result.Duration = time.Since(start)
 	r.finishJob(target.ID, job, result, err)
 	if err != nil {
 		return result, err
 	}
 
-	r.logger.Info("backup job completed", "job_id", result.JobID, "target_id", result.TargetID, "backup_type", result.BackupType, "bytes", result.Bytes, "sha256", result.SHA256, "attempts", result.Attempts, "duration_ms", result.Duration.Milliseconds())
+	r.logger.Info("traffic burst completed", "job_id", result.JobID, "target_id", result.TargetID, "bytes", result.Bytes, "sha256", result.SHA256, "attempts", result.Attempts, "duration_ms", result.Duration.Milliseconds(), "download_rate_bytes_per_second", result.DownloadRateBytesPerSecond)
+	return result, nil
+}
+
+func (r *Runner) RunOnce(ctx context.Context) (BackupResult, error) {
+	return r.runOnce(ctx, 0)
+}
+
+func (r *Runner) runOnce(ctx context.Context, downloadRateBytesPerSecond int64) (BackupResult, error) {
+	target, job, ok := r.nextJob(time.Now())
+	if !ok {
+		return BackupResult{}, fmt.Errorf("no healthy slaver targets are available")
+	}
+
+	start := time.Now()
+	result, err := r.executeWithRetry(ctx, target, job, downloadRateBytesPerSecond, 0)
+	result.Duration = time.Since(start)
+	r.finishJob(target.ID, job, result, err)
+	if err != nil {
+		return result, err
+	}
+
+	r.logger.Info("backup job completed", "job_id", result.JobID, "target_id", result.TargetID, "backup_type", result.BackupType, "bytes", result.Bytes, "sha256", result.SHA256, "attempts", result.Attempts, "duration_ms", result.Duration.Milliseconds(), "download_rate_bytes_per_second", result.DownloadRateBytesPerSecond)
 	return result, nil
 }
 
@@ -206,14 +310,14 @@ func (r *Runner) RunOnceForTarget(ctx context.Context, targetID string) (BackupR
 	}
 
 	start := time.Now()
-	result, err := r.executeWithRetry(ctx, target, job)
+	result, err := r.executeWithRetry(ctx, target, job, 0, 0)
 	result.Duration = time.Since(start)
 	r.finishJob(target.ID, job, result, err)
 	if err != nil {
 		return result, err
 	}
 
-	r.logger.Info("backup job completed", "job_id", result.JobID, "target_id", result.TargetID, "backup_type", result.BackupType, "bytes", result.Bytes, "sha256", result.SHA256, "attempts", result.Attempts, "duration_ms", result.Duration.Milliseconds())
+	r.logger.Info("backup job completed", "job_id", result.JobID, "target_id", result.TargetID, "backup_type", result.BackupType, "bytes", result.Bytes, "sha256", result.SHA256, "attempts", result.Attempts, "duration_ms", result.Duration.Milliseconds(), "download_rate_bytes_per_second", result.DownloadRateBytesPerSecond)
 	return result, nil
 }
 
@@ -269,6 +373,25 @@ func (r *Runner) nextJobForTarget(targetID string, now time.Time) (config.Slaver
 	return config.SlaverTarget{}, BackupJob{}, false
 }
 
+func (r *Runner) nextTrafficBurstJob(now time.Time) (config.SlaverTarget, BackupJob, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	targets := make([]config.SlaverTarget, 0, len(r.cfg.Slavers))
+	for _, target := range r.cfg.Slavers {
+		state := r.stateForTargetLocked(target.ID)
+		if targetIsHealthy(state, now) {
+			targets = append(targets, target)
+		}
+	}
+	if len(targets) == 0 {
+		return config.SlaverTarget{}, BackupJob{}, false
+	}
+
+	target := targets[r.rng.Intn(len(targets))]
+	return target, r.newTrafficBurstJobLocked(target, now), true
+}
+
 func (r *Runner) stateForTargetLocked(targetID string) *targetState {
 	state := r.states[targetID]
 	if state == nil {
@@ -313,6 +436,30 @@ func (r *Runner) newJobLocked(target config.SlaverTarget, state *targetState, no
 	return job
 }
 
+func (r *Runner) newTrafficBurstJobLocked(target config.SlaverTarget, now time.Time) BackupJob {
+	return BackupJob{
+		ID:         fmt.Sprintf("%s-burst-%d-%06d", r.cfg.ControllerID, now.UnixNano(), r.rng.Intn(1_000_000)),
+		Type:       BackupTypeFull,
+		DatasetID:  target.DatasetID,
+		Size:       trafficBurstRequestSize(r.cfg.BackupPolicy.TrafficMonitor),
+		Seed:       r.rng.Int63(),
+		TargetID:   target.ID,
+		TargetURL:  target.URL,
+		Controller: r.cfg.ControllerID,
+	}
+}
+
+func trafficBurstRequestSize(p config.TrafficMonitorPolicy) int64 {
+	bytes := float64(p.TotalBandwidth.BytesPerSecond) * p.BurstDuration.Duration.Seconds()
+	if bytes < 1 {
+		return 1
+	}
+	if bytes > float64(^uint64(0)>>1) {
+		return int64(^uint64(0) >> 1)
+	}
+	return int64(bytes)
+}
+
 func randomRange(rng *rand.Rand, min, max int64) int64 {
 	if max <= min {
 		return min
@@ -320,11 +467,159 @@ func randomRange(rng *rand.Rand, min, max int64) int64 {
 	return min + rng.Int63n(max-min+1)
 }
 
-func (r *Runner) executeWithRetry(ctx context.Context, target config.SlaverTarget, job BackupJob) (BackupResult, error) {
+func sleepContext(ctx context.Context, duration time.Duration) error {
+	timer := time.NewTimer(duration)
+	select {
+	case <-ctx.Done():
+		timer.Stop()
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+type dynamicRateLimitedReader struct {
+	ctx      context.Context
+	reader   io.Reader
+	rate     atomic.Int64
+	bytes    atomic.Int64
+	maxChunk int
+	deadline time.Time
+}
+
+func newDynamicRateLimitedReader(ctx context.Context, reader io.Reader, rateBytesPerSecond int64, burstDuration time.Duration) *dynamicRateLimitedReader {
+	limited := &dynamicRateLimitedReader{
+		ctx:      ctx,
+		reader:   reader,
+		maxChunk: 32 * 1024,
+	}
+	if burstDuration > 0 {
+		limited.deadline = time.Now().Add(burstDuration)
+	}
+	limited.SetRate(rateBytesPerSecond)
+	return limited
+}
+
+func (r *dynamicRateLimitedReader) SetRate(rateBytesPerSecond int64) {
+	if rateBytesPerSecond < 0 {
+		rateBytesPerSecond = 0
+	}
+	r.rate.Store(rateBytesPerSecond)
+}
+
+func (r *dynamicRateLimitedReader) Rate() int64 {
+	return r.rate.Load()
+}
+
+func (r *dynamicRateLimitedReader) Bytes() int64 {
+	return r.bytes.Load()
+}
+
+func (r *dynamicRateLimitedReader) Read(p []byte) (int, error) {
+	if r.burstFinished() {
+		return 0, io.EOF
+	}
+	rate, err := r.waitForPositiveRate()
+	if err != nil {
+		return 0, err
+	}
+	if limit := chunkLimit(rate, r.maxChunk); len(p) > limit {
+		p = p[:limit]
+	}
+
+	n, err := r.reader.Read(p)
+	if n <= 0 {
+		return n, err
+	}
+
+	r.bytes.Add(int64(n))
+	delay := time.Duration(float64(n) / float64(rate) * float64(time.Second))
+	if remaining := r.burstRemaining(); remaining >= 0 && delay > remaining {
+		delay = remaining
+	}
+	if delay > 0 {
+		timer := time.NewTimer(delay)
+		select {
+		case <-r.ctx.Done():
+			timer.Stop()
+			return n, r.ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return n, err
+}
+
+func (r *dynamicRateLimitedReader) waitForPositiveRate() (int64, error) {
+	for {
+		if r.burstFinished() {
+			return 0, io.EOF
+		}
+		rate := r.Rate()
+		if rate > 0 {
+			return rate, nil
+		}
+		wait := 100 * time.Millisecond
+		if remaining := r.burstRemaining(); remaining >= 0 && remaining < wait {
+			wait = remaining
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-r.ctx.Done():
+			timer.Stop()
+			return 0, r.ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *dynamicRateLimitedReader) burstFinished() bool {
+	return !r.deadline.IsZero() && !time.Now().Before(r.deadline)
+}
+
+func (r *dynamicRateLimitedReader) burstRemaining() time.Duration {
+	if r.deadline.IsZero() {
+		return -1
+	}
+	remaining := time.Until(r.deadline)
+	if remaining < 0 {
+		return 0
+	}
+	return remaining
+}
+
+func chunkLimit(rateBytesPerSecond int64, maxChunk int) int {
+	if maxChunk <= 0 {
+		maxChunk = 32 * 1024
+	}
+	limit := int(rateBytesPerSecond / 10)
+	if limit < 1 {
+		limit = 1
+	}
+	if limit > maxChunk {
+		return maxChunk
+	}
+	return limit
+}
+
+func counterDelta(start, end uint64) uint64 {
+	if end < start {
+		return 0
+	}
+	return end - start
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
+}
+
+func (r *Runner) executeWithRetry(ctx context.Context, target config.SlaverTarget, job BackupJob, downloadRateBytesPerSecond int64, burstDuration time.Duration) (BackupResult, error) {
 	var lastErr error
 	attempts := r.cfg.BackupPolicy.Retries + 1
 	for attempt := 1; attempt <= attempts; attempt++ {
-		result, err := r.downloadBackup(ctx, target, job)
+		result, err := r.downloadBackup(ctx, target, job, downloadRateBytesPerSecond, burstDuration)
 		result.Attempts = attempt
 		if err == nil {
 			r.metrics.RecordJob(job.Type, "success", result.Bytes, result.Duration)
@@ -345,22 +640,22 @@ func (r *Runner) executeWithRetry(ctx context.Context, target config.SlaverTarge
 		}
 	}
 	r.metrics.RecordJob(job.Type, "failure", 0, 0)
-	return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Attempts: attempts}, lastErr
+	return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Attempts: attempts, DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, lastErr
 }
 
-func (r *Runner) downloadBackup(ctx context.Context, target config.SlaverTarget, job BackupJob) (BackupResult, error) {
+func (r *Runner) downloadBackup(ctx context.Context, target config.SlaverTarget, job BackupJob, downloadRateBytesPerSecond int64, burstDuration time.Duration) (BackupResult, error) {
 	start := time.Now()
-	requestCtx, cancel := context.WithTimeout(ctx, r.cfg.BackupPolicy.RequestTimeout.Duration)
+	requestCtx, cancel := r.downloadContext(ctx)
 	defer cancel()
 
 	backupURL, err := buildBackupURL(target.URL, job)
 	if err != nil {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed}, err
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, err
 	}
 
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, backupURL, nil)
 	if err != nil {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed}, err
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, err
 	}
 	req.Header.Set("Authorization", "Bearer "+target.BearerToken)
 	req.Header.Set("User-Agent", "backuphub/0.1")
@@ -369,36 +664,118 @@ func (r *Runner) downloadBackup(ctx context.Context, target config.SlaverTarget,
 
 	resp, err := r.client.Do(req)
 	if err != nil {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Duration: time.Since(start)}, err
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Duration: time.Since(start), DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, err
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Duration: time.Since(start)}, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Duration: time.Since(start), DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
 
 	hash := sha256.New()
-	bytesRead, err := io.Copy(hash, resp.Body)
+	reader := io.Reader(resp.Body)
+	if downloadRateBytesPerSecond > 0 {
+		limited := newDynamicRateLimitedReader(requestCtx, resp.Body, downloadRateBytesPerSecond, burstDuration)
+		if r.cfg.BackupPolicy.Mode == config.BackupModeTrafficMonitor {
+			go r.adjustDownloadRate(requestCtx, limited)
+		}
+		reader = limited
+	}
+	bytesRead, err := io.Copy(hash, reader)
 	if err != nil {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start)}, err
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start), DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, err
 	}
-	if resp.ContentLength >= 0 && resp.ContentLength != bytesRead {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start)}, fmt.Errorf("content length mismatch: declared=%d actual=%d", resp.ContentLength, bytesRead)
+	if burstDuration <= 0 && resp.ContentLength >= 0 && resp.ContentLength != bytesRead {
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start), DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, fmt.Errorf("content length mismatch: declared=%d actual=%d", resp.ContentLength, bytesRead)
 	}
-	if bytesRead != job.Size {
-		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start)}, fmt.Errorf("backup size mismatch: expected=%d actual=%d", job.Size, bytesRead)
+	if burstDuration <= 0 && bytesRead != job.Size {
+		return BackupResult{JobID: job.ID, TargetID: target.ID, BackupType: job.Type, Seed: job.Seed, Bytes: bytesRead, Duration: time.Since(start), DownloadRateBytesPerSecond: downloadRateBytesPerSecond}, fmt.Errorf("backup size mismatch: expected=%d actual=%d", job.Size, bytesRead)
 	}
 
 	return BackupResult{
-		JobID:      job.ID,
-		TargetID:   target.ID,
-		BackupType: job.Type,
-		Seed:       job.Seed,
-		Bytes:      bytesRead,
-		SHA256:     hex.EncodeToString(hash.Sum(nil)),
-		Duration:   time.Since(start),
+		JobID:                      job.ID,
+		TargetID:                   target.ID,
+		BackupType:                 job.Type,
+		Seed:                       job.Seed,
+		Bytes:                      bytesRead,
+		SHA256:                     hex.EncodeToString(hash.Sum(nil)),
+		Duration:                   time.Since(start),
+		DownloadRateBytesPerSecond: downloadRateBytesPerSecond,
 	}, nil
+}
+
+func (r *Runner) downloadContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if r.cfg.BackupPolicy.Mode == config.BackupModeTrafficMonitor {
+		return context.WithCancel(ctx)
+	}
+	return context.WithTimeout(ctx, r.cfg.BackupPolicy.RequestTimeout.Duration)
+}
+
+func (r *Runner) adjustDownloadRate(ctx context.Context, limited *dynamicRateLimitedReader) {
+	p := r.cfg.BackupPolicy.TrafficMonitor
+	for {
+		startCounters, err := r.traffic.Read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.logger.Warn("dynamic download sample failed", "error", err)
+			if err := sleepContext(ctx, p.CheckInterval.Duration); err != nil {
+				return
+			}
+			continue
+		}
+		startBackupBytes := limited.Bytes()
+		startedAt := time.Now()
+
+		if err := sleepContext(ctx, p.SampleWindow.Duration); err != nil {
+			return
+		}
+
+		endCounters, err := r.traffic.Read(ctx)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			r.logger.Warn("dynamic download sample failed", "error", err)
+			if err := sleepContext(ctx, p.CheckInterval.Duration); err != nil {
+				return
+			}
+			continue
+		}
+		endBackupBytes := limited.Bytes()
+
+		elapsed := time.Since(startedAt)
+		if elapsed <= 0 {
+			elapsed = p.SampleWindow.Duration
+		}
+
+		totalReceiveRate := float64(counterDelta(startCounters.ReceiveBytes, endCounters.ReceiveBytes)) / elapsed.Seconds()
+		backupReceiveRate := float64(maxInt64(0, endBackupBytes-startBackupBytes)) / elapsed.Seconds()
+		businessReceiveRate := totalReceiveRate - backupReceiveRate
+		if businessReceiveRate < 0 {
+			businessReceiveRate = 0
+		}
+
+		nextRate := traffic.AdditionalDownloadRateBytesPerSecond(
+			traffic.Sample{ReceiveRateBytesPerSecond: businessReceiveRate},
+			p.TotalBandwidth.BytesPerSecond,
+			p.AddRatio,
+		)
+		previousRate := limited.Rate()
+		limited.SetRate(nextRate)
+		if nextRate != previousRate {
+			r.logger.Info(
+				"dynamic download rate adjusted",
+				"previous_download_rate_bytes_per_second", previousRate,
+				"next_download_rate_bytes_per_second", nextRate,
+				"total_receive_rate_bytes_per_second", int64(totalReceiveRate),
+				"backup_receive_rate_bytes_per_second", int64(backupReceiveRate),
+				"business_receive_rate_bytes_per_second", int64(businessReceiveRate),
+			)
+		}
+	}
 }
 
 func (r *Runner) finishJob(targetID string, job BackupJob, result BackupResult, err error) {

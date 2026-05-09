@@ -42,6 +42,9 @@ metrics:
 	if cfg.ControllerID != "test-master" {
 		t.Fatalf("unexpected controller id %q", cfg.ControllerID)
 	}
+	if cfg.BackupPolicy.Mode != BackupModeInterval {
+		t.Fatalf("unexpected backup mode %q", cfg.BackupPolicy.Mode)
+	}
 	if cfg.BackupPolicy.MinInterval.Duration != time.Second {
 		t.Fatalf("unexpected min interval %s", cfg.BackupPolicy.MinInterval.Duration)
 	}
@@ -95,6 +98,113 @@ backup_policy:
 	}
 }
 
+func TestLoadMasterAppliesTrafficMonitorDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadMaster(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	monitor := cfg.BackupPolicy.TrafficMonitor
+	if cfg.BackupPolicy.Mode != BackupModeTrafficMonitor {
+		t.Fatalf("mode=%q want %q", cfg.BackupPolicy.Mode, BackupModeTrafficMonitor)
+	}
+	if monitor.SampleWindow.Duration != 3*time.Second {
+		t.Fatalf("sample window=%s want 3s", monitor.SampleWindow.Duration)
+	}
+	if monitor.CheckInterval.Duration != time.Second {
+		t.Fatalf("check interval=%s want 1s", monitor.CheckInterval.Duration)
+	}
+	if monitor.MinControlBandwidth.BytesPerSecond != 10*1000*1000/8 {
+		t.Fatalf("min control bandwidth=%d want 1250000", monitor.MinControlBandwidth.BytesPerSecond)
+	}
+	if monitor.MaxSkewRatio != 0.15 {
+		t.Fatalf("max skew ratio=%f want 0.15", monitor.MaxSkewRatio)
+	}
+	if monitor.TotalBandwidth.BytesPerSecond != 25*1000*1000 {
+		t.Fatalf("total bandwidth=%d want 25000000", monitor.TotalBandwidth.BytesPerSecond)
+	}
+	if monitor.AddRatio != 0.3 {
+		t.Fatalf("add ratio=%f want 0.3", monitor.AddRatio)
+	}
+	if monitor.BurstDuration.Duration != 30*time.Second {
+		t.Fatalf("burst duration=%s want 30s", monitor.BurstDuration.Duration)
+	}
+	if monitor.Cooldown.Duration != 30*time.Second {
+		t.Fatalf("cooldown=%s want 30s", monitor.Cooldown.Duration)
+	}
+}
+
+func TestLoadMasterRejectsInvalidTrafficMonitor(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    max_skew_ratio: 2
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadMaster(path); err == nil {
+		t.Fatal("expected invalid traffic monitor error")
+	}
+}
+
+func TestLoadMasterPreservesExplicitZeroTrafficMonitorCooldown(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    cooldown: 0s
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadMaster(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BackupPolicy.TrafficMonitor.Cooldown.Duration != 0 {
+		t.Fatalf("cooldown=%s want 0s", cfg.BackupPolicy.TrafficMonitor.Cooldown.Duration)
+	}
+}
+
 func TestLoadSlaverRequiresBearerToken(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "slaver.yaml")
@@ -126,6 +236,25 @@ func TestParseSize(t *testing.T) {
 		}
 		if got != want {
 			t.Fatalf("ParseSize(%q)=%d want %d", raw, got, want)
+		}
+	}
+}
+
+func TestParseRate(t *testing.T) {
+	tests := map[string]int64{
+		"200Mbps": 25_000_000,
+		"200mbps": 25_000_000,
+		"30Mbps":  3_750_000,
+		"1MBps":   1_000_000,
+		"1MiBps":  1024 * 1024,
+	}
+	for raw, want := range tests {
+		got, err := ParseRate(raw)
+		if err != nil {
+			t.Fatalf("ParseRate(%q): %v", raw, err)
+		}
+		if got != want {
+			t.Fatalf("ParseRate(%q)=%d want %d", raw, got, want)
 		}
 	}
 }

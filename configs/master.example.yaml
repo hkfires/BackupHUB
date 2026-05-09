@@ -7,6 +7,7 @@ slavers:
     dataset_id: app-data
 
 backup_policy:
+  mode: interval
   min_interval: 35m
   max_interval: 50m
   full_every: 720h
@@ -20,6 +21,20 @@ backup_policy:
   retries: 2
   unhealthy_after: 3
   unhealthy_cooldown: 1m
+
+# backup_policy:
+#   mode: traffic_monitor
+#   traffic_monitor:
+#     interfaces:
+#       - eth0
+#     sample_window: 3s
+#     check_interval: 1s
+#     min_control_bandwidth: 2Mbps
+#     max_skew_ratio: 0.15
+#     total_bandwidth: 200Mbps
+#     add_ratio: 0.3
+#     burst_duration: 30s
+#     cooldown: 30s
 
 metrics:
   enabled: true

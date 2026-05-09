@@ -10,6 +10,11 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
+const (
+	BackupModeInterval       = "interval"
+	BackupModeTrafficMonitor = "traffic_monitor"
+)
+
 type MasterConfig struct {
 	ControllerID string         `yaml:"controller_id"`
 	Slavers      []SlaverTarget `yaml:"slavers"`
@@ -25,19 +30,21 @@ type SlaverTarget struct {
 }
 
 type BackupPolicy struct {
-	MinInterval        Duration `yaml:"min_interval"`
-	MaxInterval        Duration `yaml:"max_interval"`
-	FullEvery          Duration `yaml:"full_every"`
-	IncrementalRatio   float64  `yaml:"incremental_ratio"`
-	FullSizeMin        Size     `yaml:"full_size_min"`
-	FullSizeMax        Size     `yaml:"full_size_max"`
-	IncrementalSizeMin Size     `yaml:"incremental_size_min"`
-	IncrementalSizeMax Size     `yaml:"incremental_size_max"`
-	Concurrency        int      `yaml:"concurrency"`
-	RequestTimeout     Duration `yaml:"request_timeout"`
-	Retries            int      `yaml:"retries"`
-	UnhealthyAfter     int      `yaml:"unhealthy_after"`
-	UnhealthyCooldown  Duration `yaml:"unhealthy_cooldown"`
+	Mode               string               `yaml:"mode"`
+	MinInterval        Duration             `yaml:"min_interval"`
+	MaxInterval        Duration             `yaml:"max_interval"`
+	FullEvery          Duration             `yaml:"full_every"`
+	IncrementalRatio   float64              `yaml:"incremental_ratio"`
+	FullSizeMin        Size                 `yaml:"full_size_min"`
+	FullSizeMax        Size                 `yaml:"full_size_max"`
+	IncrementalSizeMin Size                 `yaml:"incremental_size_min"`
+	IncrementalSizeMax Size                 `yaml:"incremental_size_max"`
+	Concurrency        int                  `yaml:"concurrency"`
+	RequestTimeout     Duration             `yaml:"request_timeout"`
+	Retries            int                  `yaml:"retries"`
+	UnhealthyAfter     int                  `yaml:"unhealthy_after"`
+	UnhealthyCooldown  Duration             `yaml:"unhealthy_cooldown"`
+	TrafficMonitor     TrafficMonitorPolicy `yaml:"traffic_monitor"`
 
 	incrementalRatioSet bool
 	retriesSet          bool
@@ -56,6 +63,23 @@ type MetricsConfig struct {
 	ListenAddr string `yaml:"listen_addr"`
 }
 
+type TrafficMonitorPolicy struct {
+	Interfaces          []string `yaml:"interfaces"`
+	SampleWindow        Duration `yaml:"sample_window"`
+	CheckInterval       Duration `yaml:"check_interval"`
+	MinControlBandwidth Rate     `yaml:"min_control_bandwidth"`
+	MaxSkewRatio        float64  `yaml:"max_skew_ratio"`
+	TotalBandwidth      Rate     `yaml:"total_bandwidth"`
+	AddRatio            float64  `yaml:"add_ratio"`
+	BurstDuration       Duration `yaml:"burst_duration"`
+	Cooldown            Duration `yaml:"cooldown"`
+
+	maxSkewRatioSet  bool
+	addRatioSet      bool
+	burstDurationSet bool
+	cooldownSet      bool
+}
+
 func (p *BackupPolicy) UnmarshalYAML(value *yaml.Node) error {
 	type backupPolicy BackupPolicy
 	var raw backupPolicy
@@ -66,6 +90,21 @@ func (p *BackupPolicy) UnmarshalYAML(value *yaml.Node) error {
 	*p = BackupPolicy(raw)
 	p.incrementalRatioSet = yamlMappingHasKey(value, "incremental_ratio")
 	p.retriesSet = yamlMappingHasKey(value, "retries")
+	return nil
+}
+
+func (p *TrafficMonitorPolicy) UnmarshalYAML(value *yaml.Node) error {
+	type trafficMonitorPolicy TrafficMonitorPolicy
+	var raw trafficMonitorPolicy
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+
+	*p = TrafficMonitorPolicy(raw)
+	p.maxSkewRatioSet = yamlMappingHasKey(value, "max_skew_ratio")
+	p.addRatioSet = yamlMappingHasKey(value, "add_ratio")
+	p.burstDurationSet = yamlMappingHasKey(value, "burst_duration")
+	p.cooldownSet = yamlMappingHasKey(value, "cooldown")
 	return nil
 }
 
@@ -115,6 +154,9 @@ func (c *MasterConfig) ApplyDefaults() {
 		c.ControllerID = "backuphub-master"
 	}
 	p := &c.BackupPolicy
+	if p.Mode == "" {
+		p.Mode = BackupModeInterval
+	}
 	if p.MinInterval.Duration == 0 {
 		p.MinInterval.Duration = 30 * time.Second
 	}
@@ -154,6 +196,7 @@ func (c *MasterConfig) ApplyDefaults() {
 	if p.UnhealthyCooldown.Duration == 0 {
 		p.UnhealthyCooldown.Duration = time.Minute
 	}
+	p.TrafficMonitor.ApplyDefaults()
 	if c.Metrics.Enabled && c.Metrics.ListenAddr == "" {
 		c.Metrics.ListenAddr = "0.0.0.0:39080"
 	}
@@ -204,6 +247,9 @@ func (c MasterConfig) Validate() error {
 }
 
 func (p BackupPolicy) Validate() error {
+	if p.Mode != BackupModeInterval && p.Mode != BackupModeTrafficMonitor {
+		return fmt.Errorf("backup_policy.mode must be %q or %q", BackupModeInterval, BackupModeTrafficMonitor)
+	}
 	if p.MinInterval.Duration <= 0 {
 		return fmt.Errorf("backup_policy.min_interval must be positive")
 	}
@@ -237,6 +283,9 @@ func (p BackupPolicy) Validate() error {
 	if p.UnhealthyCooldown.Duration <= 0 {
 		return fmt.Errorf("backup_policy.unhealthy_cooldown must be positive")
 	}
+	if err := p.TrafficMonitor.Validate("backup_policy.traffic_monitor", p.Mode == BackupModeTrafficMonitor); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -264,6 +313,61 @@ func (c SlaverConfig) Validate() error {
 	}
 	if c.MaxBackupSize.Bytes <= 0 {
 		return fmt.Errorf("max_backup_size must be positive")
+	}
+	return nil
+}
+
+func (p *TrafficMonitorPolicy) ApplyDefaults() {
+	if p.SampleWindow.Duration == 0 {
+		p.SampleWindow.Duration = 3 * time.Second
+	}
+	if p.CheckInterval.Duration == 0 {
+		p.CheckInterval.Duration = time.Second
+	}
+	if p.MinControlBandwidth.BytesPerSecond == 0 {
+		p.MinControlBandwidth.BytesPerSecond = 10 * 1000 * 1000 / 8
+	}
+	if !p.maxSkewRatioSet {
+		p.MaxSkewRatio = 0.15
+	}
+	if !p.addRatioSet {
+		p.AddRatio = 0.3
+	}
+	if !p.burstDurationSet && p.BurstDuration.Duration == 0 {
+		p.BurstDuration.Duration = 30 * time.Second
+	}
+	if !p.cooldownSet && p.Cooldown.Duration == 0 {
+		p.Cooldown.Duration = 30 * time.Second
+	}
+}
+
+func (p TrafficMonitorPolicy) Validate(prefix string, required bool) error {
+	if !required {
+		return nil
+	}
+	if p.SampleWindow.Duration <= 0 {
+		return fmt.Errorf("%s.sample_window must be positive", prefix)
+	}
+	if p.CheckInterval.Duration <= 0 {
+		return fmt.Errorf("%s.check_interval must be positive", prefix)
+	}
+	if p.MinControlBandwidth.BytesPerSecond <= 0 {
+		return fmt.Errorf("%s.min_control_bandwidth must be positive", prefix)
+	}
+	if p.MaxSkewRatio < 0 || p.MaxSkewRatio > 1 {
+		return fmt.Errorf("%s.max_skew_ratio must be between 0 and 1", prefix)
+	}
+	if p.TotalBandwidth.BytesPerSecond <= 0 {
+		return fmt.Errorf("%s.total_bandwidth must be positive", prefix)
+	}
+	if p.AddRatio <= 0 || p.AddRatio > 1 {
+		return fmt.Errorf("%s.add_ratio must be > 0 and <= 1", prefix)
+	}
+	if p.BurstDuration.Duration <= 0 {
+		return fmt.Errorf("%s.burst_duration must be positive", prefix)
+	}
+	if p.Cooldown.Duration < 0 {
+		return fmt.Errorf("%s.cooldown must be non-negative", prefix)
 	}
 	return nil
 }

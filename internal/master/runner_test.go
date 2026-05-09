@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"backuphub/internal/metrics"
 	"backuphub/internal/payload"
 	"backuphub/internal/slaver"
+	"backuphub/internal/traffic"
 )
 
 func TestRunOnceCompletesFullThenIncrementalBackup(t *testing.T) {
@@ -128,6 +130,83 @@ func TestRunSchedulesEachTargetIndependently(t *testing.T) {
 	}
 }
 
+func TestTrafficMonitorTriggersWithoutIntervalWait(t *testing.T) {
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/backup" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		doneOnce.Do(func() { close(done) })
+
+		q := r.URL.Query()
+		size, err := strconv.ParseInt(q.Get("size"), 10, 64)
+		if err != nil {
+			http.Error(w, "invalid size", http.StatusBadRequest)
+			return
+		}
+		seed, err := strconv.ParseInt(q.Get("seed"), 10, 64)
+		if err != nil {
+			http.Error(w, "invalid seed", http.StatusBadRequest)
+			return
+		}
+
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+		_, _ = io.Copy(w, payload.NewReader(seed, size))
+	}))
+	defer server.Close()
+
+	cfg := testMasterConfig(server.URL)
+	cfg.BackupPolicy.Mode = config.BackupModeTrafficMonitor
+	cfg.BackupPolicy.MinInterval = config.Duration{Duration: time.Hour}
+	cfg.BackupPolicy.MaxInterval = config.Duration{Duration: time.Hour}
+	cfg.BackupPolicy.TrafficMonitor = config.TrafficMonitorPolicy{
+		SampleWindow:        config.Duration{Duration: time.Millisecond},
+		CheckInterval:       config.Duration{Duration: time.Millisecond},
+		MinControlBandwidth: config.Rate{BytesPerSecond: 1},
+		MaxSkewRatio:        0.1,
+		TotalBandwidth:      config.Rate{BytesPerSecond: 1_000_000_000},
+		AddRatio:            0.3,
+		BurstDuration:       config.Duration{Duration: 20 * time.Millisecond},
+		Cooldown:            config.Duration{Duration: time.Hour},
+	}
+	runner := NewRunner(cfg, slog.Default())
+	runner.traffic = &testTrafficReader{values: []traffic.Counters{
+		{ReceiveBytes: 0, TransmitBytes: 0},
+		{ReceiveBytes: 1_000_000, TransmitBytes: 1_000_000},
+	}}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- runner.Run(ctx)
+	}()
+
+	select {
+	case <-done:
+		cancel()
+	case <-time.After(time.Second):
+		cancel()
+		t.Fatal("timed out waiting for traffic monitor to trigger backup")
+	}
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("runner returned unexpected error: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("runner did not stop after context cancellation")
+	}
+}
+
 func TestMetricsHandlerExposesMasterMetrics(t *testing.T) {
 	cfg := testMasterConfig("http://127.0.0.1:1")
 	cfg.Metrics.Enabled = true
@@ -149,6 +228,75 @@ func TestMetricsHandlerExposesMasterMetrics(t *testing.T) {
 	if !strings.Contains(body, `backup_bytes_total{role="master",backup_type="full",status="success"} 1234`) {
 		t.Fatalf("metrics did not include master byte counter:\n%s", body)
 	}
+}
+
+func TestDynamicRateLimitedReaderPausesAndResumes(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	limited := newDynamicRateLimitedReader(ctx, strings.NewReader("abc"), 0, 0)
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 1)
+		n, err := limited.Read(buf)
+		if err != nil {
+			done <- err
+			return
+		}
+		if n != 1 || string(buf[:n]) != "a" {
+			done <- fmt.Errorf("read %q bytes=%d, want %q bytes=1", string(buf[:n]), n, "a")
+			return
+		}
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		t.Fatalf("read completed while rate was zero: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	limited.SetRate(1024 * 1024)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read did not resume after rate increased")
+	}
+}
+
+func TestDynamicRateLimitedReaderStopsAtBurstDuration(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	body := strings.Repeat("x", 1024*1024)
+	limited := newDynamicRateLimitedReader(ctx, strings.NewReader(body), 1024, 20*time.Millisecond)
+	n, err := io.Copy(io.Discard, limited)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n <= 0 {
+		t.Fatal("expected burst reader to copy some bytes")
+	}
+	if n >= int64(len(body)) {
+		t.Fatalf("burst reader copied %d bytes, want less than full body", n)
+	}
+}
+
+type testTrafficReader struct {
+	values []traffic.Counters
+	index  int
+}
+
+func (r *testTrafficReader) Read(context.Context) (traffic.Counters, error) {
+	if r.index >= len(r.values) {
+		return r.values[len(r.values)-1], nil
+	}
+	value := r.values[r.index]
+	r.index++
+	return value, nil
 }
 
 func newCountingBackupServer(t *testing.T, token string, count *atomic.Int32, notify func()) *httptest.Server {
