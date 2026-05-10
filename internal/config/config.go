@@ -64,22 +64,25 @@ type MetricsConfig struct {
 }
 
 type TrafficMonitorPolicy struct {
-	Interfaces          []string `yaml:"interfaces"`
-	SampleWindow        Duration `yaml:"sample_window"`
-	CheckInterval       Duration `yaml:"check_interval"`
-	MinControlBandwidth Rate     `yaml:"min_control_bandwidth"`
-	MaxSkewRatio        float64  `yaml:"max_skew_ratio"`
-	TotalBandwidth      Rate     `yaml:"total_bandwidth"`
-	AddRatio            float64  `yaml:"add_ratio"`
-	DynamicAdjust       bool     `yaml:"dynamic_adjust"`
-	BurstDuration       Duration `yaml:"burst_duration"`
-	Cooldown            Duration `yaml:"cooldown"`
+	Interfaces     []string             `yaml:"interfaces"`
+	SampleWindow   Duration             `yaml:"sample_window"`
+	CheckInterval  Duration             `yaml:"check_interval"`
+	MaxSkewRatio   float64              `yaml:"max_skew_ratio"`
+	TotalBandwidth Rate                 `yaml:"total_bandwidth"`
+	Rules          []TrafficMonitorRule `yaml:"rules"`
+	DynamicAdjust  bool                 `yaml:"dynamic_adjust"`
+	BurstDuration  Duration             `yaml:"burst_duration"`
+	Cooldown       Duration             `yaml:"cooldown"`
 
 	maxSkewRatioSet  bool
-	addRatioSet      bool
 	dynamicAdjustSet bool
 	burstDurationSet bool
 	cooldownSet      bool
+}
+
+type TrafficMonitorRule struct {
+	MinControlBandwidth Rate    `yaml:"min_control_bandwidth"`
+	AddRatio            float64 `yaml:"add_ratio"`
 }
 
 func (p *BackupPolicy) UnmarshalYAML(value *yaml.Node) error {
@@ -104,7 +107,6 @@ func (p *TrafficMonitorPolicy) UnmarshalYAML(value *yaml.Node) error {
 
 	*p = TrafficMonitorPolicy(raw)
 	p.maxSkewRatioSet = yamlMappingHasKey(value, "max_skew_ratio")
-	p.addRatioSet = yamlMappingHasKey(value, "add_ratio")
 	p.dynamicAdjustSet = yamlMappingHasKey(value, "dynamic_adjust")
 	p.burstDurationSet = yamlMappingHasKey(value, "burst_duration")
 	p.cooldownSet = yamlMappingHasKey(value, "cooldown")
@@ -327,14 +329,8 @@ func (p *TrafficMonitorPolicy) ApplyDefaults() {
 	if p.CheckInterval.Duration == 0 {
 		p.CheckInterval.Duration = time.Second
 	}
-	if p.MinControlBandwidth.BytesPerSecond == 0 {
-		p.MinControlBandwidth.BytesPerSecond = 10 * 1000 * 1000 / 8
-	}
 	if !p.maxSkewRatioSet {
 		p.MaxSkewRatio = 0.15
-	}
-	if !p.addRatioSet {
-		p.AddRatio = 0.3
 	}
 	if !p.dynamicAdjustSet {
 		p.DynamicAdjust = true
@@ -357,17 +353,29 @@ func (p TrafficMonitorPolicy) Validate(prefix string, required bool) error {
 	if p.CheckInterval.Duration <= 0 {
 		return fmt.Errorf("%s.check_interval must be positive", prefix)
 	}
-	if p.MinControlBandwidth.BytesPerSecond <= 0 {
-		return fmt.Errorf("%s.min_control_bandwidth must be positive", prefix)
-	}
 	if p.MaxSkewRatio < 0 || p.MaxSkewRatio > 1 {
 		return fmt.Errorf("%s.max_skew_ratio must be between 0 and 1", prefix)
 	}
 	if p.TotalBandwidth.BytesPerSecond <= 0 {
 		return fmt.Errorf("%s.total_bandwidth must be positive", prefix)
 	}
-	if p.AddRatio <= 0 || p.AddRatio > 1 {
-		return fmt.Errorf("%s.add_ratio must be > 0 and <= 1", prefix)
+	if len(p.Rules) == 0 {
+		return fmt.Errorf("%s.rules must contain at least one rule", prefix)
+	}
+	seenThresholds := map[int64]int{}
+	for i, rule := range p.Rules {
+		rulePrefix := fmt.Sprintf("%s.rules[%d]", prefix, i)
+		threshold := rule.MinControlBandwidth.BytesPerSecond
+		if threshold <= 0 {
+			return fmt.Errorf("%s.min_control_bandwidth must be positive", rulePrefix)
+		}
+		if previous, ok := seenThresholds[threshold]; ok {
+			return fmt.Errorf("%s.min_control_bandwidth duplicates %s.rules[%d].min_control_bandwidth", rulePrefix, prefix, previous)
+		}
+		seenThresholds[threshold] = i
+		if rule.AddRatio <= 0 {
+			return fmt.Errorf("%s.add_ratio must be > 0", rulePrefix)
+		}
 	}
 	if p.BurstDuration.Duration <= 0 {
 		return fmt.Errorf("%s.burst_duration must be positive", prefix)

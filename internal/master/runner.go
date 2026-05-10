@@ -199,10 +199,9 @@ func (r *Runner) runTrafficMonitor(ctx context.Context) error {
 		"master traffic monitor started",
 		"sample_window_ms", p.SampleWindow.Duration.Milliseconds(),
 		"check_interval_ms", p.CheckInterval.Duration.Milliseconds(),
-		"min_control_bandwidth_bytes_per_second", p.MinControlBandwidth.BytesPerSecond,
 		"max_skew_ratio", p.MaxSkewRatio,
 		"total_bandwidth_bytes_per_second", p.TotalBandwidth.BytesPerSecond,
-		"add_ratio", p.AddRatio,
+		"rules", trafficMonitorRulesForLog(p),
 		"dynamic_adjust", p.DynamicAdjust,
 		"burst_duration_ms", p.BurstDuration.Duration.Milliseconds(),
 		"cooldown_ms", p.Cooldown.Duration.Milliseconds(),
@@ -221,14 +220,21 @@ func (r *Runner) runTrafficMonitor(ctx context.Context) error {
 			continue
 		}
 
-		downloadRate := traffic.AdditionalDownloadRateBytesPerSecond(sample, p.TotalBandwidth.BytesPerSecond, p.AddRatio)
-		if !sample.Balanced(p.MinControlBandwidth.BytesPerSecond, p.MaxSkewRatio) || downloadRate <= 0 {
+		rule, matched := selectTrafficMonitorTriggerRule(sample, p)
+		downloadRate := int64(0)
+		if matched {
+			downloadRate = traffic.AdditionalDownloadRateBytesPerSecond(sample, p.TotalBandwidth.BytesPerSecond, rule.AddRatio)
+		}
+		if !matched || downloadRate <= 0 {
 			r.logger.Debug(
 				"traffic monitor not ready",
 				"receive_rate_bytes_per_second", int64(sample.ReceiveRateBytesPerSecond),
 				"transmit_rate_bytes_per_second", int64(sample.TransmitRateBytesPerSecond),
 				"total_rate_bytes_per_second", int64(sample.TotalRateBytesPerSecond),
 				"skew_ratio", sample.SkewRatio,
+				"matched_rule", matched,
+				"rule_min_control_bandwidth_bytes_per_second", rule.MinControlBandwidth.BytesPerSecond,
+				"rule_add_ratio", rule.AddRatio,
 				"candidate_download_rate_bytes_per_second", downloadRate,
 			)
 			if err := sleepContext(ctx, p.CheckInterval.Duration); err != nil {
@@ -243,6 +249,8 @@ func (r *Runner) runTrafficMonitor(ctx context.Context) error {
 			"transmit_rate_bytes_per_second", int64(sample.TransmitRateBytesPerSecond),
 			"total_rate_bytes_per_second", int64(sample.TotalRateBytesPerSecond),
 			"skew_ratio", sample.SkewRatio,
+			"rule_min_control_bandwidth_bytes_per_second", rule.MinControlBandwidth.BytesPerSecond,
+			"rule_add_ratio", rule.AddRatio,
 			"download_rate_bytes_per_second", downloadRate,
 			"burst_duration_ms", p.BurstDuration.Duration.Milliseconds(),
 		)
@@ -459,6 +467,56 @@ func trafficBurstRequestSize(p config.TrafficMonitorPolicy) int64 {
 		return int64(^uint64(0) >> 1)
 	}
 	return int64(bytes)
+}
+
+type trafficMonitorRuleLogValue struct {
+	MinControlBandwidthBytesPerSecond int64   `json:"min_control_bandwidth_bytes_per_second"`
+	AddRatio                          float64 `json:"add_ratio"`
+}
+
+func trafficMonitorRulesForLog(p config.TrafficMonitorPolicy) []trafficMonitorRuleLogValue {
+	values := make([]trafficMonitorRuleLogValue, 0, len(p.Rules))
+	for _, rule := range p.Rules {
+		values = append(values, trafficMonitorRuleLogValue{
+			MinControlBandwidthBytesPerSecond: rule.MinControlBandwidth.BytesPerSecond,
+			AddRatio:                          rule.AddRatio,
+		})
+	}
+	return values
+}
+
+func selectTrafficMonitorTriggerRule(sample traffic.Sample, p config.TrafficMonitorPolicy) (config.TrafficMonitorRule, bool) {
+	var selected config.TrafficMonitorRule
+	var selectedThreshold int64
+	for _, rule := range p.Rules {
+		threshold := rule.MinControlBandwidth.BytesPerSecond
+		if threshold <= selectedThreshold {
+			continue
+		}
+		if !sample.Balanced(threshold, p.MaxSkewRatio) {
+			continue
+		}
+		selected = rule
+		selectedThreshold = threshold
+	}
+	return selected, selectedThreshold > 0
+}
+
+func selectTrafficMonitorDynamicRule(receiveRateBytesPerSecond float64, p config.TrafficMonitorPolicy) (config.TrafficMonitorRule, bool) {
+	var selected config.TrafficMonitorRule
+	var selectedThreshold int64
+	for _, rule := range p.Rules {
+		threshold := rule.MinControlBandwidth.BytesPerSecond
+		if threshold <= selectedThreshold {
+			continue
+		}
+		if receiveRateBytesPerSecond < float64(threshold) {
+			continue
+		}
+		selected = rule
+		selectedThreshold = threshold
+	}
+	return selected, selectedThreshold > 0
 }
 
 func randomRange(rng *rand.Rand, min, max int64) int64 {
@@ -759,11 +817,15 @@ func (r *Runner) adjustDownloadRate(ctx context.Context, limited *dynamicRateLim
 			businessReceiveRate = 0
 		}
 
-		nextRate := traffic.AdditionalDownloadRateBytesPerSecond(
-			traffic.Sample{ReceiveRateBytesPerSecond: businessReceiveRate},
-			p.TotalBandwidth.BytesPerSecond,
-			p.AddRatio,
-		)
+		rule, matched := selectTrafficMonitorDynamicRule(businessReceiveRate, p)
+		nextRate := int64(0)
+		if matched {
+			nextRate = traffic.AdditionalDownloadRateBytesPerSecond(
+				traffic.Sample{ReceiveRateBytesPerSecond: businessReceiveRate},
+				p.TotalBandwidth.BytesPerSecond,
+				rule.AddRatio,
+			)
+		}
 		previousRate := limited.Rate()
 		limited.SetRate(nextRate)
 		if nextRate != previousRate {
@@ -774,6 +836,9 @@ func (r *Runner) adjustDownloadRate(ctx context.Context, limited *dynamicRateLim
 				"total_receive_rate_bytes_per_second", int64(totalReceiveRate),
 				"backup_receive_rate_bytes_per_second", int64(backupReceiveRate),
 				"business_receive_rate_bytes_per_second", int64(businessReceiveRate),
+				"matched_rule", matched,
+				"rule_min_control_bandwidth_bytes_per_second", rule.MinControlBandwidth.BytesPerSecond,
+				"rule_add_ratio", rule.AddRatio,
 			)
 		}
 	}

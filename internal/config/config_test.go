@@ -112,6 +112,9 @@ backup_policy:
   mode: traffic_monitor
   traffic_monitor:
     total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
 `)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
@@ -131,17 +134,14 @@ backup_policy:
 	if monitor.CheckInterval.Duration != time.Second {
 		t.Fatalf("check interval=%s want 1s", monitor.CheckInterval.Duration)
 	}
-	if monitor.MinControlBandwidth.BytesPerSecond != 10*1000*1000/8 {
-		t.Fatalf("min control bandwidth=%d want 1250000", monitor.MinControlBandwidth.BytesPerSecond)
-	}
 	if monitor.MaxSkewRatio != 0.15 {
 		t.Fatalf("max skew ratio=%f want 0.15", monitor.MaxSkewRatio)
 	}
 	if monitor.TotalBandwidth.BytesPerSecond != 25*1000*1000 {
 		t.Fatalf("total bandwidth=%d want 25000000", monitor.TotalBandwidth.BytesPerSecond)
 	}
-	if monitor.AddRatio != 0.3 {
-		t.Fatalf("add ratio=%f want 0.3", monitor.AddRatio)
+	if len(monitor.Rules) != 1 {
+		t.Fatalf("rules length=%d want 1", len(monitor.Rules))
 	}
 	if !monitor.DynamicAdjust {
 		t.Fatal("expected default dynamic adjust to be enabled")
@@ -151,6 +151,54 @@ backup_policy:
 	}
 	if monitor.Cooldown.Duration != 30*time.Second {
 		t.Fatalf("cooldown=%s want 30s", monitor.Cooldown.Duration)
+	}
+}
+
+func TestLoadMasterParsesTrafficMonitorRules(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
+      - min_control_bandwidth: 5Mbps
+        add_ratio: 1
+      - min_control_bandwidth: 50Mbps
+        add_ratio: 0.3
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadMaster(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := cfg.BackupPolicy.TrafficMonitor.Rules
+	if len(rules) != 3 {
+		t.Fatalf("rules length=%d want 3", len(rules))
+	}
+	if rules[0].MinControlBandwidth.BytesPerSecond != 1250 {
+		t.Fatalf("low rule threshold=%d want 1250", rules[0].MinControlBandwidth.BytesPerSecond)
+	}
+	if rules[0].AddRatio != 2 {
+		t.Fatalf("low rule add ratio=%f want 2", rules[0].AddRatio)
+	}
+	if rules[1].MinControlBandwidth.BytesPerSecond != 625000 {
+		t.Fatalf("middle rule threshold=%d want 625000", rules[1].MinControlBandwidth.BytesPerSecond)
+	}
+	if rules[2].MinControlBandwidth.BytesPerSecond != 6250000 {
+		t.Fatalf("high rule threshold=%d want 6250000", rules[2].MinControlBandwidth.BytesPerSecond)
 	}
 }
 
@@ -179,6 +227,59 @@ backup_policy:
 	}
 }
 
+func TestLoadMasterRejectsTrafficMonitorWithoutRules(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadMaster(path); err == nil {
+		t.Fatal("expected missing traffic monitor rules error")
+	}
+}
+
+func TestLoadMasterRejectsDuplicateTrafficMonitorRuleThresholds(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 1
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadMaster(path); err == nil {
+		t.Fatal("expected duplicate traffic monitor rule threshold error")
+	}
+}
+
 func TestLoadMasterPreservesExplicitZeroTrafficMonitorCooldown(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "master.yaml")
@@ -193,6 +294,9 @@ backup_policy:
   mode: traffic_monitor
   traffic_monitor:
     total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
     cooldown: 0s
 `)
 	if err := os.WriteFile(path, data, 0o600); err != nil {
@@ -222,6 +326,9 @@ backup_policy:
   mode: traffic_monitor
   traffic_monitor:
     total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
     dynamic_adjust: false
 `)
 	if err := os.WriteFile(path, data, 0o600); err != nil {

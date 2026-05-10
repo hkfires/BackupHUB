@@ -56,18 +56,27 @@ func TestSampleBalancedRequiresBidirectionalTrafficAndLowSkew(t *testing.T) {
 func TestAdditionalDownloadRateHonorsTotalBandwidth(t *testing.T) {
 	tests := map[string]struct {
 		receiveRate float64
+		addRatio    float64
 		want        int64
 	}{
 		"adds ratio when there is room": {
 			receiveRate: 100_000_000 / 8,
+			addRatio:    0.3,
 			want:        30_000_000 / 8,
+		},
+		"adds more than current receive rate when ratio is above one": {
+			receiveRate: 10_000 / 8,
+			addRatio:    2,
+			want:        20_000 / 8,
 		},
 		"caps to remaining bandwidth": {
 			receiveRate: 180_000_000 / 8,
+			addRatio:    0.3,
 			want:        20_000_000 / 8,
 		},
 		"skips when already at cap": {
 			receiveRate: 200_000_000 / 8,
+			addRatio:    0.3,
 			want:        0,
 		},
 	}
@@ -75,7 +84,7 @@ func TestAdditionalDownloadRateHonorsTotalBandwidth(t *testing.T) {
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
 			sample := Sample{ReceiveRateBytesPerSecond: tt.receiveRate}
-			got := AdditionalDownloadRateBytesPerSecond(sample, 200_000_000/8, 0.3)
+			got := AdditionalDownloadRateBytesPerSecond(sample, 200_000_000/8, tt.addRatio)
 			if got != tt.want {
 				t.Fatalf("AdditionalDownloadRateBytesPerSecond()=%d want %d", got, tt.want)
 			}

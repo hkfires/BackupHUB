@@ -166,14 +166,15 @@ func TestTrafficMonitorTriggersWithoutIntervalWait(t *testing.T) {
 	cfg.BackupPolicy.MinInterval = config.Duration{Duration: time.Hour}
 	cfg.BackupPolicy.MaxInterval = config.Duration{Duration: time.Hour}
 	cfg.BackupPolicy.TrafficMonitor = config.TrafficMonitorPolicy{
-		SampleWindow:        config.Duration{Duration: time.Millisecond},
-		CheckInterval:       config.Duration{Duration: time.Millisecond},
-		MinControlBandwidth: config.Rate{BytesPerSecond: 1},
-		MaxSkewRatio:        0.1,
-		TotalBandwidth:      config.Rate{BytesPerSecond: 1_000_000_000},
-		AddRatio:            0.3,
-		BurstDuration:       config.Duration{Duration: 20 * time.Millisecond},
-		Cooldown:            config.Duration{Duration: time.Hour},
+		SampleWindow:   config.Duration{Duration: time.Millisecond},
+		CheckInterval:  config.Duration{Duration: time.Millisecond},
+		MaxSkewRatio:   0.1,
+		TotalBandwidth: config.Rate{BytesPerSecond: 1_000_000_000},
+		Rules: []config.TrafficMonitorRule{
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 1}, AddRatio: 0.3},
+		},
+		BurstDuration: config.Duration{Duration: 20 * time.Millisecond},
+		Cooldown:      config.Duration{Duration: time.Hour},
 	}
 	runner := NewRunner(cfg, slog.Default())
 	runner.traffic = &testTrafficReader{values: []traffic.Counters{
@@ -282,6 +283,76 @@ func TestDynamicRateLimitedReaderStopsAtBurstDuration(t *testing.T) {
 	}
 	if n >= int64(len(body)) {
 		t.Fatalf("burst reader copied %d bytes, want less than full body", n)
+	}
+}
+
+func TestSelectTrafficMonitorTriggerRuleChoosesHighestMatchedThreshold(t *testing.T) {
+	p := config.TrafficMonitorPolicy{
+		MaxSkewRatio: 0.15,
+		Rules: []config.TrafficMonitorRule{
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 1250}, AddRatio: 2},
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 625000}, AddRatio: 1},
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 6250000}, AddRatio: 0.3},
+		},
+	}
+	sample := traffic.Sample{
+		ReceiveRateBytesPerSecond:  700000,
+		TransmitRateBytesPerSecond: 690000,
+		SkewRatio:                  0.02,
+	}
+
+	rule, ok := selectTrafficMonitorTriggerRule(sample, p)
+	if !ok {
+		t.Fatal("expected a matched rule")
+	}
+	if rule.MinControlBandwidth.BytesPerSecond != 625000 {
+		t.Fatalf("matched threshold=%d want 625000", rule.MinControlBandwidth.BytesPerSecond)
+	}
+	if rule.AddRatio != 1 {
+		t.Fatalf("matched add ratio=%f want 1", rule.AddRatio)
+	}
+}
+
+func TestSelectTrafficMonitorTriggerRuleRequiresBalancedTraffic(t *testing.T) {
+	p := config.TrafficMonitorPolicy{
+		MaxSkewRatio: 0.15,
+		Rules: []config.TrafficMonitorRule{
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 1250}, AddRatio: 2},
+		},
+	}
+	sample := traffic.Sample{
+		ReceiveRateBytesPerSecond:  700000,
+		TransmitRateBytesPerSecond: 1000,
+		SkewRatio:                  0.99,
+	}
+
+	if _, ok := selectTrafficMonitorTriggerRule(sample, p); ok {
+		t.Fatal("expected no rule when traffic is skewed")
+	}
+}
+
+func TestSelectTrafficMonitorDynamicRuleUsesReceiveRateOnly(t *testing.T) {
+	p := config.TrafficMonitorPolicy{
+		Rules: []config.TrafficMonitorRule{
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 1250}, AddRatio: 2},
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 625000}, AddRatio: 1},
+			{MinControlBandwidth: config.Rate{BytesPerSecond: 6250000}, AddRatio: 0.3},
+		},
+	}
+
+	rule, ok := selectTrafficMonitorDynamicRule(7_000_000, p)
+	if !ok {
+		t.Fatal("expected a matched dynamic rule")
+	}
+	if rule.MinControlBandwidth.BytesPerSecond != 6250000 {
+		t.Fatalf("matched threshold=%d want 6250000", rule.MinControlBandwidth.BytesPerSecond)
+	}
+	if rule.AddRatio != 0.3 {
+		t.Fatalf("matched add ratio=%f want 0.3", rule.AddRatio)
+	}
+
+	if _, ok := selectTrafficMonitorDynamicRule(1000, p); ok {
+		t.Fatal("expected no dynamic rule below the lowest threshold")
 	}
 }
 

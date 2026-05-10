@@ -29,10 +29,15 @@ backup_policy:
 #       - eth0
 #     sample_window: 3s
 #     check_interval: 1s
-#     min_control_bandwidth: 2Mbps
 #     max_skew_ratio: 0.15
 #     total_bandwidth: 200Mbps
-#     add_ratio: 0.3
+#     rules:
+#       - min_control_bandwidth: 10Kbps
+#         add_ratio: 2
+#       - min_control_bandwidth: 5Mbps
+#         add_ratio: 1
+#       - min_control_bandwidth: 50Mbps
+#         add_ratio: 0.3
 #     dynamic_adjust: true
 #     burst_duration: 30s
 #     cooldown: 30s
