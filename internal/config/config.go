@@ -71,11 +71,13 @@ type TrafficMonitorPolicy struct {
 	MaxSkewRatio        float64  `yaml:"max_skew_ratio"`
 	TotalBandwidth      Rate     `yaml:"total_bandwidth"`
 	AddRatio            float64  `yaml:"add_ratio"`
+	DynamicAdjust       bool     `yaml:"dynamic_adjust"`
 	BurstDuration       Duration `yaml:"burst_duration"`
 	Cooldown            Duration `yaml:"cooldown"`
 
 	maxSkewRatioSet  bool
 	addRatioSet      bool
+	dynamicAdjustSet bool
 	burstDurationSet bool
 	cooldownSet      bool
 }
@@ -103,6 +105,7 @@ func (p *TrafficMonitorPolicy) UnmarshalYAML(value *yaml.Node) error {
 	*p = TrafficMonitorPolicy(raw)
 	p.maxSkewRatioSet = yamlMappingHasKey(value, "max_skew_ratio")
 	p.addRatioSet = yamlMappingHasKey(value, "add_ratio")
+	p.dynamicAdjustSet = yamlMappingHasKey(value, "dynamic_adjust")
 	p.burstDurationSet = yamlMappingHasKey(value, "burst_duration")
 	p.cooldownSet = yamlMappingHasKey(value, "cooldown")
 	return nil
@@ -332,6 +335,9 @@ func (p *TrafficMonitorPolicy) ApplyDefaults() {
 	}
 	if !p.addRatioSet {
 		p.AddRatio = 0.3
+	}
+	if !p.dynamicAdjustSet {
+		p.DynamicAdjust = true
 	}
 	if !p.burstDurationSet && p.BurstDuration.Duration == 0 {
 		p.BurstDuration.Duration = 30 * time.Second

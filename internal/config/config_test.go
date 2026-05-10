@@ -143,6 +143,9 @@ backup_policy:
 	if monitor.AddRatio != 0.3 {
 		t.Fatalf("add ratio=%f want 0.3", monitor.AddRatio)
 	}
+	if !monitor.DynamicAdjust {
+		t.Fatal("expected default dynamic adjust to be enabled")
+	}
 	if monitor.BurstDuration.Duration != 30*time.Second {
 		t.Fatalf("burst duration=%s want 30s", monitor.BurstDuration.Duration)
 	}
@@ -202,6 +205,35 @@ backup_policy:
 	}
 	if cfg.BackupPolicy.TrafficMonitor.Cooldown.Duration != 0 {
 		t.Fatalf("cooldown=%s want 0s", cfg.BackupPolicy.TrafficMonitor.Cooldown.Duration)
+	}
+}
+
+func TestLoadMasterPreservesExplicitFalseTrafficMonitorDynamicAdjust(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "master.yaml")
+	data := []byte(`
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    dynamic_adjust: false
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadMaster(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.BackupPolicy.TrafficMonitor.DynamicAdjust {
+		t.Fatal("expected dynamic_adjust=false to be preserved")
 	}
 }
 

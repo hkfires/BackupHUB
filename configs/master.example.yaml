@@ -33,6 +33,7 @@ backup_policy:
 #     max_skew_ratio: 0.15
 #     total_bandwidth: 200Mbps
 #     add_ratio: 0.3
+#     dynamic_adjust: true
 #     burst_duration: 30s
 #     cooldown: 30s
 

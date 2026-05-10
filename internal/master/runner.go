@@ -203,6 +203,7 @@ func (r *Runner) runTrafficMonitor(ctx context.Context) error {
 		"max_skew_ratio", p.MaxSkewRatio,
 		"total_bandwidth_bytes_per_second", p.TotalBandwidth.BytesPerSecond,
 		"add_ratio", p.AddRatio,
+		"dynamic_adjust", p.DynamicAdjust,
 		"burst_duration_ms", p.BurstDuration.Duration.Milliseconds(),
 		"cooldown_ms", p.Cooldown.Duration.Milliseconds(),
 	)
@@ -677,7 +678,7 @@ func (r *Runner) downloadBackup(ctx context.Context, target config.SlaverTarget,
 	reader := io.Reader(resp.Body)
 	if downloadRateBytesPerSecond > 0 {
 		limited := newDynamicRateLimitedReader(requestCtx, resp.Body, downloadRateBytesPerSecond, burstDuration)
-		if r.cfg.BackupPolicy.Mode == config.BackupModeTrafficMonitor {
+		if r.cfg.BackupPolicy.Mode == config.BackupModeTrafficMonitor && r.cfg.BackupPolicy.TrafficMonitor.DynamicAdjust {
 			go r.adjustDownloadRate(requestCtx, limited)
 		}
 		reader = limited
