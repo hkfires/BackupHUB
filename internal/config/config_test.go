@@ -344,6 +344,94 @@ backup_policy:
 	}
 }
 
+func TestLoadMasterRejectsUnknownFields(t *testing.T) {
+	tests := map[string]string{
+		"top-level": `
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+unexpected: true
+`,
+		"backup-policy": `
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  unexpected: true
+`,
+		"traffic-monitor": `
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
+    unexpected: true
+`,
+		"traffic-monitor-rule": `
+controller_id: test-master
+slavers:
+  - id: node-a
+    url: http://127.0.0.1:39081
+    bearer_token: token-a
+    dataset_id: dataset-a
+backup_policy:
+  mode: traffic_monitor
+  traffic_monitor:
+    total_bandwidth: 200Mbps
+    rules:
+      - min_control_bandwidth: 10Kbps
+        add_ratio: 2
+        unexpected: true
+`,
+	}
+
+	for name, data := range tests {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "master.yaml")
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadMaster(path); err == nil {
+				t.Fatal("expected unknown field error")
+			}
+		})
+	}
+}
+
+func TestLoadSlaverRejectsUnknownFields(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "slaver.yaml")
+	data := []byte(`
+node_id: node-a
+listen_addr: 127.0.0.1:39081
+bearer_token: secret
+max_backup_size: 10MiB
+unexpected: true
+`)
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := LoadSlaver(path); err == nil {
+		t.Fatal("expected unknown field error")
+	}
+}
+
 func TestLoadSlaverRequiresBearerToken(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "slaver.yaml")

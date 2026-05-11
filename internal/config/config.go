@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/url"
@@ -85,7 +86,46 @@ type TrafficMonitorRule struct {
 	AddRatio            float64 `yaml:"add_ratio"`
 }
 
+var backupPolicyYAMLKeys = map[string]struct{}{
+	"mode":                 {},
+	"min_interval":         {},
+	"max_interval":         {},
+	"full_every":           {},
+	"incremental_ratio":    {},
+	"full_size_min":        {},
+	"full_size_max":        {},
+	"incremental_size_min": {},
+	"incremental_size_max": {},
+	"concurrency":          {},
+	"request_timeout":      {},
+	"retries":              {},
+	"unhealthy_after":      {},
+	"unhealthy_cooldown":   {},
+	"traffic_monitor":      {},
+}
+
+var trafficMonitorPolicyYAMLKeys = map[string]struct{}{
+	"interfaces":      {},
+	"sample_window":   {},
+	"check_interval":  {},
+	"max_skew_ratio":  {},
+	"total_bandwidth": {},
+	"rules":           {},
+	"dynamic_adjust":  {},
+	"burst_duration":  {},
+	"cooldown":        {},
+}
+
+var trafficMonitorRuleYAMLKeys = map[string]struct{}{
+	"min_control_bandwidth": {},
+	"add_ratio":             {},
+}
+
 func (p *BackupPolicy) UnmarshalYAML(value *yaml.Node) error {
+	if err := rejectUnknownMappingKeys(value, backupPolicyYAMLKeys); err != nil {
+		return err
+	}
+
 	type backupPolicy BackupPolicy
 	var raw backupPolicy
 	if err := value.Decode(&raw); err != nil {
@@ -99,6 +139,10 @@ func (p *BackupPolicy) UnmarshalYAML(value *yaml.Node) error {
 }
 
 func (p *TrafficMonitorPolicy) UnmarshalYAML(value *yaml.Node) error {
+	if err := rejectUnknownMappingKeys(value, trafficMonitorPolicyYAMLKeys); err != nil {
+		return err
+	}
+
 	type trafficMonitorPolicy TrafficMonitorPolicy
 	var raw trafficMonitorPolicy
 	if err := value.Decode(&raw); err != nil {
@@ -110,6 +154,37 @@ func (p *TrafficMonitorPolicy) UnmarshalYAML(value *yaml.Node) error {
 	p.dynamicAdjustSet = yamlMappingHasKey(value, "dynamic_adjust")
 	p.burstDurationSet = yamlMappingHasKey(value, "burst_duration")
 	p.cooldownSet = yamlMappingHasKey(value, "cooldown")
+	return nil
+}
+
+func (r *TrafficMonitorRule) UnmarshalYAML(value *yaml.Node) error {
+	if err := rejectUnknownMappingKeys(value, trafficMonitorRuleYAMLKeys); err != nil {
+		return err
+	}
+
+	type trafficMonitorRule TrafficMonitorRule
+	var raw trafficMonitorRule
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	*r = TrafficMonitorRule(raw)
+	return nil
+}
+
+func rejectUnknownMappingKeys(value *yaml.Node, allowed map[string]struct{}) error {
+	if value.Kind != yaml.MappingNode {
+		return nil
+	}
+	for i := 0; i+1 < len(value.Content); i += 2 {
+		key := value.Content[i]
+		if _, ok := allowed[key.Value]; ok {
+			continue
+		}
+		if key.Line > 0 {
+			return fmt.Errorf("unknown field %q at line %d", key.Value, key.Line)
+		}
+		return fmt.Errorf("unknown field %q", key.Value)
+	}
 	return nil
 }
 
@@ -148,7 +223,9 @@ func loadYAML(path string, out any) error {
 	if err != nil {
 		return fmt.Errorf("read config %q: %w", path, err)
 	}
-	if err := yaml.Unmarshal(data, out); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(out); err != nil {
 		return fmt.Errorf("parse config %q: %w", path, err)
 	}
 	return nil
